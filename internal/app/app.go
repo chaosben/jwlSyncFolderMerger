@@ -80,7 +80,7 @@ type runner struct {
 	work  string
 	log   *slog.Logger
 	rep   *Report
-	media map[string]string // media hash -> verified file on disk
+	media map[string]string // media key (content SHA-256) -> verified file on disk
 	thumb string
 	files map[*merge.Snapshot]*jwlfile.File
 	ops   []op
@@ -173,7 +173,9 @@ func (r *runner) load(path string) (*loaded, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := model.Load(conn)
+	db, err := model.LoadWith(conn, model.Options{MediaKey: func(m model.Media) string {
+		return r.mediaKey(f, m)
+	}})
 	conn.Close()
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
@@ -181,22 +183,39 @@ func (r *runner) load(path string) (*loaded, error) {
 	if len(db.Warnings) > 0 {
 		r.log.Debug("dangling references dropped", "file", filepath.Base(path), "count", len(db.Warnings))
 	}
-	for h, m := range db.Media {
-		if _, ok := r.media[h]; ok {
-			continue
-		}
-		if p, ok := f.Files[m.FilePath]; ok {
-			if got, err := jwlfile.HashFile(p); err == nil && got == h {
-				r.media[h] = p
-			}
-		}
-	}
 	if p, ok := f.Files[jwlfile.ThumbnailName]; ok && r.thumb == "" {
 		r.thumb = p
 	}
 	snap := &merge.Snapshot{Name: filepath.Base(path), Time: f.Modified, DB: db}
 	r.files[snap] = f
 	return &loaded{file: f, snap: snap}, nil
+}
+
+// mediaKey identifies a media row by the SHA-256 of its file, provided the
+// archive holds the file and the delivered hash describes it (apps differ in
+// how they write that hash). The verified file is remembered for writing.
+// Without a verified file the delivered hash stays the key and the row has no
+// file; a run that needs it fails in writeCurrent.
+func (r *runner) mediaKey(f *jwlfile.File, m model.Media) string {
+	p, ok := f.Files[m.FilePath]
+	if !ok {
+		r.log.Debug("media file missing in archive", "file", filepath.Base(f.Path), "media", m.FilePath)
+		return m.Hash
+	}
+	sum, err := jwlfile.HashFile(p)
+	if err != nil {
+		r.log.Debug("media file unreadable", "file", filepath.Base(f.Path), "media", m.FilePath, "err", err)
+		return m.Hash
+	}
+	if !jwlfile.MatchesMediaHash(sum, m.Hash) {
+		r.log.Debug("media file does not match its hash", "file", filepath.Base(f.Path), "media", m.FilePath,
+			"hash", m.Hash, "sha256", sum)
+		return m.Hash
+	}
+	if _, ok := r.media[sum]; !ok {
+		r.media[sum] = p
+	}
+	return sum
 }
 
 type device struct {
@@ -495,12 +514,19 @@ func (r *runner) writeCurrent(db *model.DB, sources []*merge.Source, current *lo
 	if r.thumb != "" {
 		files[jwlfile.ThumbnailName] = r.thumb
 	}
+	var missing []string
 	for h, name := range paths {
 		p, ok := r.media[h]
 		if !ok {
-			return fmt.Errorf("media file for hash %s not found in any backup", h)
+			missing = append(missing, fmt.Sprintf("%s (hash %s)", name, db.Media[h].Hash))
+			continue
 		}
 		files[name] = p
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("%d media file(s) not found in any backup or not matching their hash: %s",
+			len(missing), strings.Join(missing, ", "))
 	}
 	m := jwlfile.Manifest{
 		Name:         "UserdataBackup_" + r.now.Format("2006-01-02") + "_" + DeviceName + folder.Ext,

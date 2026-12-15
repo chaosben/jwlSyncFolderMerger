@@ -146,7 +146,10 @@ type InputFieldKey struct {
 	TextTag string
 }
 
-// Media is a row of IndependentMedia; Hash is the SHA-256 of the file.
+// Media is a row of IndependentMedia. Hash is kept exactly as the app stored
+// it: the SHA-256 of the file, which JW Library for iOS writes without the
+// leading zero of each byte. It is therefore not the identity of the file;
+// see DB.Media.
 type Media struct {
 	OriginalFilename, FilePath, MimeType, Hash string
 }
@@ -158,7 +161,7 @@ type PlaylistLoc struct {
 }
 
 type PlaylistMedia struct {
-	MediaHash     string
+	MediaHash     string // media key, see DB.Media
 	DurationTicks int64
 }
 
@@ -177,7 +180,7 @@ type PlaylistItem struct {
 	Label                                    string
 	StartTrimOffsetTicks, EndTrimOffsetTicks sql.NullInt64
 	Accuracy, EndAction                      int64
-	ThumbnailHash                            string // media hash, "" if none
+	ThumbnailHash                            string // media key, "" if none
 	Locs                                     []PlaylistLoc
 	Medias                                   []PlaylistMedia
 	Markers                                  []PlaylistMarker
@@ -201,7 +204,7 @@ type DB struct {
 	TagMaps       []TagMap
 	Bookmarks     map[BookmarkSlot]Bookmark
 	InputFields   map[InputFieldKey]string
-	Media         map[string]Media        // by hash
+	Media         map[string]Media        // by media key: content SHA-256 if the file was seen, else the delivered Hash
 	Playlists     map[string]PlaylistItem // by signature
 	Warnings      []string                // dangling references dropped while loading
 }

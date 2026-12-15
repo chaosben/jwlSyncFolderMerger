@@ -3,7 +3,9 @@
 package testutil
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,11 +43,14 @@ func pubLocation() model.Location {
 	}
 }
 
-// Builder fills a model.DB.
-type Builder struct{ DB *model.DB }
+// Builder fills a model.DB. Files holds the media files that belong to it.
+type Builder struct {
+	DB    *model.DB
+	Files map[string][]byte
+}
 
 func New() *Builder {
-	b := &Builder{DB: model.NewDB()}
+	b := &Builder{DB: model.NewDB(), Files: map[string][]byte{}}
 	b.DB.SchemaVersion = 16
 	l := pubLocation()
 	b.DB.Locations[l.Key()] = l
@@ -98,6 +103,36 @@ func (b *Builder) Bookmark(slot, doc int64, title string) *Builder {
 	return b
 }
 
+// MediaContent returns synthetic file content whose SHA-256 has at least one
+// byte below 0x10, so that its unpadded notation differs from the regular one.
+func MediaContent(seed string) []byte {
+	for i := 0; ; i++ {
+		c := []byte(fmt.Sprintf("%s-%d", seed, i))
+		sum := sha256.Sum256(c)
+		full := hex.EncodeToString(sum[:])
+		if jwlfile.UnpaddedHex(full) != full {
+			return c
+		}
+	}
+}
+
+// Playlist adds a playlist item with one media file. unpadded stores the hash
+// like JW Library for iOS does (bytes without leading zero).
+func (b *Builder) Playlist(label, file string, content []byte, unpadded bool) *Builder {
+	sum := sha256.Sum256(content)
+	key := hex.EncodeToString(sum[:])
+	delivered := key
+	if unpadded {
+		delivered = jwlfile.UnpaddedHex(key)
+	}
+	b.DB.Media[key] = model.Media{OriginalFilename: label + ".jpeg", FilePath: file, MimeType: "image/jpeg", Hash: delivered}
+	b.Files[file] = content
+	p := model.PlaylistItem{Label: label, Accuracy: 1,
+		Medias: []model.PlaylistMedia{{MediaHash: key, DurationTicks: 40000000}}}
+	b.DB.Playlists[p.Signature()] = p
+	return b
+}
+
 // Clone deep-copies a database so tests can derive device states.
 func Clone(src *model.DB) *model.DB {
 	db := model.NewDB()
@@ -135,6 +170,12 @@ func Clone(src *model.DB) *model.DB {
 // The generation marker in db.Marker is kept (simulates a restored current).
 func WriteJWL(t testing.TB, path, device string, modified time.Time, db *model.DB) {
 	t.Helper()
+	WriteJWLFiles(t, path, device, modified, db, nil)
+}
+
+// WriteJWLFiles is WriteJWL with media files (archive entry name -> content).
+func WriteJWLFiles(t testing.TB, path, device string, modified time.Time, db *model.DB, files map[string][]byte) {
+	t.Helper()
 	dir := t.TempDir()
 	tmpl := filepath.Join(dir, "template.db")
 	conn, err := jwlfile.OpenDB(tmpl)
@@ -160,7 +201,15 @@ func WriteJWL(t testing.TB, path, device string, modified time.Time, db *model.D
 			DatabaseName: jwlfile.DefaultDBName, Hash: hash, SchemaVersion: 16,
 		},
 	}
-	if err := jwlfile.Write(path, m, out, nil); err != nil {
+	src := map[string]string{}
+	for name, content := range files {
+		p := filepath.Join(dir, "media-"+name)
+		if err := os.WriteFile(p, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src[name] = p
+	}
+	if err := jwlfile.Write(path, m, out, src); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(path, modified, modified); err != nil {

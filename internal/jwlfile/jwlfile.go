@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -205,6 +206,34 @@ func HashFile(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// UnpaddedHex converts a hex digest into the form JW Library for iOS stores in
+// IndependentMedia.Hash: every byte is printed without its leading zero
+// ("0a" becomes "a", "00" becomes "0"), so the result can be shorter than the
+// input. A string that is not valid hex is returned unchanged.
+func UnpaddedHex(sum string) string {
+	raw, err := hex.DecodeString(sum)
+	if err != nil {
+		return sum
+	}
+	var b strings.Builder
+	for _, c := range raw {
+		b.WriteString(strconv.FormatUint(uint64(c), 16))
+	}
+	return b.String()
+}
+
+// MatchesMediaHash reports whether delivered (IndependentMedia.Hash as stored
+// by an app) describes the file with the hex SHA-256 fileSum. Both the regular
+// and the unpadded notation are accepted. The delivered value is never padded
+// back, because that would be ambiguous.
+func MatchesMediaHash(fileSum, delivered string) bool {
+	fileSum, delivered = strings.ToLower(fileSum), strings.ToLower(delivered)
+	if fileSum == "" || delivered == "" {
+		return false
+	}
+	return delivered == fileSum || delivered == UnpaddedHex(fileSum)
 }
 
 // Write creates a .jwlibrary archive at dest. files maps archive entry names

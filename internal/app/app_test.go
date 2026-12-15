@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chaosben/jwlSyncFolderMerger/internal/folder"
+	"github.com/chaosben/jwlSyncFolderMerger/internal/jwlfile"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/merge"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/model"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/status"
@@ -29,6 +30,30 @@ func (e *env) put(device string, at time.Time, db *model.DB) string {
 	p := filepath.Join(e.dir, tu.BackupName(device, at))
 	tu.WriteJWL(e.t, p, device, at, db)
 	return p
+}
+
+func (e *env) putBuilder(device string, at time.Time, b *tu.Builder) string {
+	p := filepath.Join(e.dir, tu.BackupName(device, at))
+	tu.WriteJWLFiles(e.t, p, device, at, b.DB, b.Files)
+	return p
+}
+
+// currentFiles returns the media entries of current.jwlibrary by name.
+func (e *env) currentFiles() map[string][]byte {
+	e.t.Helper()
+	f, err := jwlfile.Open(filepath.Join(e.dir, "current.jwlibrary"), e.t.TempDir())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	out := map[string][]byte{}
+	for name, path := range f.Files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		out[name] = raw
+	}
+	return out
 }
 
 func (e *env) run(now time.Time, mod ...func(*Config)) (*Report, error) {
@@ -484,4 +509,109 @@ func TestStatusPageShowsGuard(t *testing.T) {
 			t.Errorf("page lacks %q", want)
 		}
 	}
+}
+
+// JW Library for iOS stores IndependentMedia.Hash without the leading zero of
+// each byte; the media file must still be found and the hash kept as delivered.
+func TestPlaylistMediaWithUnpaddedHash(t *testing.T) {
+	e := newEnv(t)
+	content := tu.MediaContent("picture")
+	b := tu.New().Mark("m1", 1, 1, 0, 5, 1).Playlist("Picture", "AAAA.jpeg", content, true)
+	e.putBuilder("iPad", tu.Date(1, 10), b)
+	if rep := e.mustRun(tu.Date(2, 0)); rep.Outcome != Merged {
+		t.Fatalf("outcome = %s, want %s", rep.Outcome, Merged)
+	}
+	cur := e.current()
+	if len(cur.Playlists) != 1 || len(cur.Media) != 1 {
+		t.Fatalf("playlists=%d media=%d, want 1/1", len(cur.Playlists), len(cur.Media))
+	}
+	for _, m := range cur.Media {
+		if len(m.Hash) >= 64 || !jwlfile.MatchesMediaHash(mustHash(t, content), m.Hash) {
+			t.Errorf("hash %q was not kept as delivered", m.Hash)
+		}
+		if got := e.currentFiles()[m.FilePath]; string(got) != string(content) {
+			t.Errorf("media file %s missing or changed in current", m.FilePath)
+		}
+	}
+	if len(e.incoming()) != 0 {
+		t.Errorf("backup was not archived: %v", e.incoming())
+	}
+
+	// a later backup with the same playlist changes nothing
+	b2 := tu.New().Mark("m1", 1, 1, 0, 5, 1).Playlist("Picture", "AAAA.jpeg", content, true)
+	e.putBuilder("iPad", tu.Date(3, 10), b2)
+	if rep := e.mustRun(tu.Date(4, 0)); rep.Outcome != Unchanged {
+		t.Errorf("second run: outcome = %s, want %s", rep.Outcome, Unchanged)
+	}
+}
+
+// The same file delivered with a regular and an unpadded hash is one media
+// row and one playlist item, whichever device is newer.
+func TestSameMediaInBothHashNotations(t *testing.T) {
+	content := tu.MediaContent("shared")
+	for _, tc := range []struct {
+		name           string
+		padded, unpadd int // day of the backup
+	}{{"unpadded newer", 1, 2}, {"padded newer", 2, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.putBuilder("Phone", tu.Date(tc.padded, 10), tu.New().Playlist("Shared", "PHONE.jpeg", content, false))
+			e.putBuilder("iPad", tu.Date(tc.unpadd, 10), tu.New().Playlist("Shared", "IPAD.jpeg", content, true))
+			e.mustRun(tu.Date(3, 0))
+			cur := e.current()
+			if len(cur.Playlists) != 1 || len(cur.Media) != 1 {
+				t.Fatalf("playlists=%d media=%d, want 1/1", len(cur.Playlists), len(cur.Media))
+			}
+			files := e.currentFiles()
+			for _, m := range cur.Media {
+				if string(files[m.FilePath]) != string(content) {
+					t.Errorf("media file %s missing in current", m.FilePath)
+				}
+			}
+		})
+	}
+}
+
+// A media row without its file aborts the run with a stable message and
+// leaves the folder untouched.
+func TestMissingMediaFileAborts(t *testing.T) {
+	e := newEnv(t)
+	b := tu.New().Mark("m1", 1, 1, 0, 5, 1).
+		Playlist("One", "ONE.jpeg", tu.MediaContent("one"), true).
+		Playlist("Two", "TWO.jpeg", tu.MediaContent("two"), false)
+	b.Files = nil
+	e.putBuilder("iPad", tu.Date(1, 10), b)
+	var msgs []string
+	for i := 0; i < 3; i++ {
+		_, err := e.run(tu.Date(2, 0))
+		if err == nil {
+			t.Fatal("run succeeded without media files")
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] || msgs[1] != msgs[2] {
+		t.Errorf("error message is not stable: %q", msgs)
+	}
+	if !strings.Contains(msgs[0], "ONE.jpeg") || !strings.Contains(msgs[0], "TWO.jpeg") {
+		t.Errorf("message does not name all files: %s", msgs[0])
+	}
+	if _, err := os.Stat(filepath.Join(e.dir, "current.jwlibrary")); !os.IsNotExist(err) {
+		t.Error("current was written")
+	}
+	if len(e.incoming()) != 1 {
+		t.Errorf("backup was moved: %v", e.incoming())
+	}
+}
+
+func mustHash(t *testing.T, content []byte) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(p, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h, err := jwlfile.HashFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }

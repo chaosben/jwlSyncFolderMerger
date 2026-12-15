@@ -12,9 +12,24 @@ const (
 	MaxSchema = 16
 )
 
+// Options adjust how a database is loaded.
+type Options struct {
+	// MediaKey returns the key under which a media row is stored in DB.Media
+	// and referenced by playlist items. Callers that can see the media files
+	// return the SHA-256 of the content, so that the same file is recognised
+	// across devices that write IndependentMedia.Hash differently. nil keeps
+	// the delivered Hash as the key.
+	MediaKey func(Media) string
+}
+
 // Load reads a user database. Dangling references (JW Library runs without
 // foreign key enforcement) are dropped and recorded in DB.Warnings.
 func Load(db *sql.DB) (*DB, error) {
+	return LoadWith(db, Options{})
+}
+
+// LoadWith is Load with options.
+func LoadWith(db *sql.DB, opt Options) (*DB, error) {
 	out := NewDB()
 	if err := db.QueryRow("PRAGMA user_version").Scan(&out.SchemaVersion); err != nil {
 		return nil, err
@@ -22,7 +37,7 @@ func Load(db *sql.DB) (*DB, error) {
 	if out.SchemaVersion < MinSchema || out.SchemaVersion > MaxSchema {
 		return nil, fmt.Errorf("unsupported schema version %d (supported %d-%d)", out.SchemaVersion, MinSchema, MaxSchema)
 	}
-	l := loader{db: db, out: out}
+	l := loader{db: db, out: out, opt: opt}
 	steps := []func() error{
 		l.locations, l.userMarks, l.notes, l.tags, l.media, l.playlists,
 		l.tagMaps, l.bookmarks, l.inputFields,
@@ -38,12 +53,13 @@ func Load(db *sql.DB) (*DB, error) {
 type loader struct {
 	db        *sql.DB
 	out       *DB
+	opt       Options
 	locByID   map[int64]LocKey
 	markByID  map[int64]string
 	noteByID  map[int64]string
 	tagByID   map[int64]TagKey
-	mediaByID map[int64]string
-	mediaPath map[string]string // FilePath -> hash
+	mediaByID map[int64]string  // id -> media key
+	mediaPath map[string]string // FilePath -> media key
 	plByID    map[int64]string
 }
 
@@ -212,9 +228,13 @@ func (l *loader) media() error {
 		if err := r.Scan(&id, &m.OriginalFilename, &m.FilePath, &m.MimeType, &m.Hash); err != nil {
 			return err
 		}
-		l.mediaByID[id] = m.Hash
-		l.mediaPath[m.FilePath] = m.Hash
-		l.out.Media[m.Hash] = m
+		key := m.Hash
+		if l.opt.MediaKey != nil {
+			key = l.opt.MediaKey(m)
+		}
+		l.mediaByID[id] = key
+		l.mediaPath[m.FilePath] = key
+		l.out.Media[key] = m
 		return nil
 	})
 }

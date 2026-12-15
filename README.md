@@ -259,7 +259,9 @@ has **changed** there:
 - **Deletions** are detected and propagated (including cleaning up displaced
   highlights after a publication update).
 - **Bookmarks**: on a slot conflict the older bookmark moves to a free slot.
-- **Tags, input fields, playlists** including images are merged as well.
+- **Tags, input fields, playlists** including images are merged as well. Media
+  files are recognised by their content, so the same picture coming from two
+  devices is kept once.
 - A device without a known starting point (new, or never restored `current`) can
   only add, never delete.
 
