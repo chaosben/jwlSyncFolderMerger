@@ -219,6 +219,7 @@ xattr -d com.apple.quarantine ~/bin/jwlSyncFolderMerger   # downloaded binaries 
   jwlsfm_status.html                      status page – open it in a browser
   UserdataBackup_…_<device>.jwlibrary     new device backups (any file name)
   archive/devices/<device>.jwlibrary      last processed backup per device
+                                          (<device>-<id> since January 2027, see below)
   archive/generations/current_*.jwlibrary previous results (default: 5)
 ```
 
@@ -268,6 +269,26 @@ has **changed** there:
 How does the tool know that a device restored `current`? `current` contains an
 invisible generation marker (a Location row with KeySymbol `jwlSyncFolderMerger`)
 that JW Library keeps when restoring and in its next backup.
+
+### JW Library since January 2027
+
+The app version of January 2027 writes a different backup format. It is supported
+together with the old one; `current.jwlibrary` is still written in the old format,
+which the new app restores without loss.
+
+Every Android device now calls itself just `Android`. The tool therefore does not rely
+on the device name but on an installation id in the backup. The app creates a new id
+when it is updated and **each time you restore `current.jwlibrary`**:
+
+- The status page and `archive/devices/` show names like `Android-1f3a2b4c`. After a
+  restore the device appears under a new id; the old entry does no harm and disappears
+  after `-device-expiry-days`.
+- The first backup after the app update is matched with the last old backup of the same
+  device. If that is not possible without doubt, the backup can only add, never delete.
+- **Never restore the backup of one device directly on another one** (e.g. the phone's
+  backup on the tablet). Both would then have the same id and count as one device, and
+  highlights that only one of them has could be deleted. Always use `current.jwlibrary`,
+  also to set up a new device.
 
 ## Safety
 
@@ -370,7 +391,8 @@ sha256sum --ignore-missing -c checksums.txt
 - Merging is content-neutral: highlights are anchored to paragraph numbers and
   token positions, not to text. Highlights displaced by a publication revision
   are not re-anchored.
-- Two devices with the same device name are treated as one device.
+- Backups of app versions before January 2027: two devices with the same device name are
+  treated as one device. Newer versions: see "JW Library since January 2027".
 - Supports database schema 14–16; the result uses the highest schema of the inputs.
 
 ## Development

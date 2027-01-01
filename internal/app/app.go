@@ -19,7 +19,6 @@ import (
 	"github.com/chaosben/jwlSyncFolderMerger/internal/dbwrite"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/folder"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/jwlfile"
-	"github.com/chaosben/jwlSyncFolderMerger/internal/jwltime"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/merge"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/model"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/status"
@@ -219,10 +218,19 @@ func (r *runner) mediaKey(f *jwlfile.File, m model.Media) string {
 }
 
 type device struct {
-	name     string
-	base     *loaded   // last processed backup (archive/devices)
-	extras   []string  // further archived files of this device
-	incoming []*loaded // new backups, oldest first
+	name      string    // lineage key
+	installID string    // "" for backups of older app versions
+	base      *loaded   // last processed backup (archive/devices)
+	extras    []string  // further archived files of this device
+	incoming  []*loaded // new backups, oldest first
+}
+
+// latest returns the newest known backup, nil if there is none.
+func (d *device) latest() *loaded {
+	if len(d.incoming) > 0 {
+		return d.incoming[len(d.incoming)-1]
+	}
+	return d.base
 }
 
 func (r *runner) run() error {
@@ -254,9 +262,10 @@ func (r *runner) run() error {
 
 	// devices: archived bases and incoming backups
 	devices := map[string]*device{}
-	dev := func(name string) *device {
+	dev := func(f *jwlfile.File) *device {
+		name := lineageKey(f)
 		if devices[name] == nil {
-			devices[name] = &device{name: name}
+			devices[name] = &device{name: name, installID: f.InstallID}
 		}
 		return devices[name]
 	}
@@ -270,7 +279,7 @@ func (r *runner) run() error {
 			r.warn("archived device backup unreadable", "file", p, "err", err)
 			continue
 		}
-		d := dev(b.file.Device())
+		d := dev(b.file)
 		if d.base == nil || b.snap.Time.After(d.base.snap.Time) {
 			if d.base != nil {
 				d.extras = append(d.extras, d.base.file.Path)
@@ -307,20 +316,34 @@ func (r *runner) run() error {
 		case name == "" || name == DeviceName:
 			r.warn("not a device backup, left untouched", "file", filepath.Base(p), "device", name)
 			continue
+		case in.file.NewFormat && in.file.InstallID == "":
+			// the name alone may stand for several devices
+			r.warn("backup without installation id, left untouched", "file", filepath.Base(p), "device", name)
+			continue
 		case seen[in.file.DBHash] != "":
 			r.log.Info("duplicate backup", "file", filepath.Base(p), "same_as", filepath.Base(seen[in.file.DBHash]))
 			r.plan("delete", p, "")
 			continue
 		}
 		seen[in.file.DBHash] = p
-		d := dev(name)
+		d := dev(in.file)
 		if d.base != nil && !in.snap.Time.After(d.base.snap.Time) {
-			r.log.Info("backup older than the processed one", "file", filepath.Base(p), "device", name)
+			r.log.Info("backup older than the processed one", "file", filepath.Base(p), "device", d.name)
 			r.plan("delete", p, "")
 			continue
 		}
 		d.incoming = append(d.incoming, in)
 	}
+
+	for _, d := range devices {
+		sort.SliceStable(d.incoming, func(i, j int) bool {
+			if !d.incoming[i].snap.Time.Equal(d.incoming[j].snap.Time) {
+				return d.incoming[i].snap.Time.Before(d.incoming[j].snap.Time)
+			}
+			return d.incoming[i].snap.Name < d.incoming[j].snap.Name
+		})
+	}
+	r.bridge(devices)
 
 	names := make([]string, 0, len(devices))
 	for n := range devices {
@@ -333,12 +356,6 @@ func (r *runner) run() error {
 		for _, p := range d.extras {
 			r.plan("delete", p, "")
 		}
-		sort.SliceStable(d.incoming, func(i, j int) bool {
-			if !d.incoming[i].snap.Time.Equal(d.incoming[j].snap.Time) {
-				return d.incoming[i].snap.Time.Before(d.incoming[j].snap.Time)
-			}
-			return d.incoming[i].snap.Name < d.incoming[j].snap.Name
-		})
 		if len(d.incoming) == 0 {
 			if d.base != nil && r.now.Sub(d.base.snap.Time) > r.cfg.DeviceExpiry {
 				r.log.Info("device expired", "device", n, "last_backup", d.base.snap.Time)
@@ -351,7 +368,7 @@ func (r *runner) run() error {
 			}
 			continue
 		}
-		src := r.source(d, gens)
+		src := r.source(d, gens, current != nil)
 		sources = append(sources, src)
 		r.rep.Devices = append(r.rep.Devices, n)
 		last := d.incoming[len(d.incoming)-1]
@@ -421,7 +438,7 @@ func (r *runner) run() error {
 // source builds the merge history of one device. If a backup carries the
 // marker of a known generation that its predecessor did not have, the device
 // restored that generation: it becomes the base.
-func (r *runner) source(d *device, gens map[string]*merge.Snapshot) *merge.Source {
+func (r *runner) source(d *device, gens map[string]*merge.Snapshot, haveCurrent bool) *merge.Source {
 	src := &merge.Source{Device: d.name}
 	prevMarker := ""
 	if d.base != nil {
@@ -448,8 +465,10 @@ func (r *runner) source(d *device, gens map[string]*merge.Snapshot) *merge.Sourc
 	case restoreAt >= 0:
 		src.Base = gens[chain[restoreAt].DB.Marker]
 		chain = chain[restoreAt:]
-	case src.Base == nil && len(chain) > 1:
-		// first sight of this device: its oldest backup is the known start
+	case src.Base == nil && len(chain) > 1 && !haveCurrent:
+		// first run: the oldest backup of the device is the known start. Later
+		// on that would hide what it has in common with its newer backups but
+		// current lacks, so the device stays without a base and only adds.
 		src.Base = chain[0]
 		chain = chain[1:]
 	}
@@ -483,26 +502,16 @@ func newGenerationID(now time.Time) string {
 }
 
 func (r *runner) writeCurrent(db *model.DB, sources []*merge.Source, current *loaded) error {
-	// template: newest database with the highest schema version
-	var tmpl *merge.Snapshot
-	for _, s := range sources {
-		for _, c := range s.Chain {
-			if tmpl == nil || c.DB.SchemaVersion > tmpl.DB.SchemaVersion ||
-				(c.DB.SchemaVersion == tmpl.DB.SchemaVersion && c.Time.After(tmpl.Time)) {
-				tmpl = c
-			}
-		}
-	}
-	tmplFile := r.fileOf(tmpl)
-	if tmplFile == nil {
-		return errors.New("internal: template file not found")
+	tmplPath, schema, err := r.template(sources, current)
+	if err != nil {
+		return err
 	}
 	genID := ""
 	if !r.cfg.NoMarker {
 		genID = newGenerationID(r.now)
 	}
 	dbPath := filepath.Join(r.work, "merged.db")
-	paths, err := dbwrite.Write(tmplFile.DBPath, dbPath, db, dbwrite.Options{Marker: genID, LastModified: r.now})
+	paths, err := dbwrite.Write(tmplPath, dbPath, db, dbwrite.Options{Marker: genID, LastModified: r.now})
 	if err != nil {
 		return fmt.Errorf("write database: %w", err)
 	}
@@ -528,19 +537,7 @@ func (r *runner) writeCurrent(db *model.DB, sources []*merge.Source, current *lo
 		return fmt.Errorf("%d media file(s) not found in any backup or not matching their hash: %s",
 			len(missing), strings.Join(missing, ", "))
 	}
-	m := jwlfile.Manifest{
-		Name:         "UserdataBackup_" + r.now.Format("2006-01-02") + "_" + DeviceName + folder.Ext,
-		CreationDate: r.now.Format("2006-01-02"),
-		Version:      1,
-		Type:         0,
-		UserDataBackup: jwlfile.UserDataBackup{
-			LastModifiedDate: jwltime.FormatDB(r.now),
-			DeviceName:       DeviceName,
-			DatabaseName:     jwlfile.DefaultDBName,
-			Hash:             hash,
-			SchemaVersion:    tmplFile.SchemaVersion,
-		},
-	}
+	m := outputManifest(r.now, hash, schema)
 	tmpDir := r.lay.TempDir()
 	if r.cfg.DryRun {
 		tmpDir = r.work
@@ -572,10 +569,6 @@ func (r *runner) writeCurrent(db *model.DB, sources []*merge.Source, current *lo
 	pre = append(pre, op{"rename", tmp, r.lay.Current()})
 	r.ops = append(pre, r.ops...)
 	return r.pruneGenerations(current != nil)
-}
-
-func (r *runner) fileOf(s *merge.Snapshot) *jwlfile.File {
-	return r.files[s]
 }
 
 func (r *runner) pruneGenerations(adding bool) error {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -57,7 +58,9 @@ type File struct {
 	DBHash        string            // SHA-256 of the checkpointed database (manifest hashes are unreliable)
 	Modified      time.Time         // parsed userDataBackup.lastModifiedDate
 	SchemaVersion int               // PRAGMA user_version
-	Files         map[string]string // other entries (media, thumbnail): name -> path on disk
+	NewFormat     bool              // database layout introduced in January 2027
+	InstallID     string            // identifies the app database, "" for the old layout; see readInstallID
+	Files         map[string]string // other entries (media, thumbnail): name in the archive -> path on disk
 }
 
 // Device returns the device name from the manifest.
@@ -106,7 +109,7 @@ func (f *File) extract() error {
 		if e.FileInfo().IsDir() {
 			continue
 		}
-		if name == "" || strings.ContainsAny(name, `/\:`) || name == "." || name == ".." {
+		if !safeEntryName(name) {
 			return fmt.Errorf("unexpected entry %q in archive", name)
 		}
 		if e.UncompressedSize64 > maxEntrySize {
@@ -116,7 +119,10 @@ func (f *File) extract() error {
 		if total > maxArchiveSize {
 			return errors.New("archive too large")
 		}
-		dst := filepath.Join(f.Dir, name)
+		dst := filepath.Join(f.Dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
 		if err := extractEntry(e, dst); err != nil {
 			return err
 		}
@@ -149,6 +155,13 @@ func (f *File) extract() error {
 		}
 	}
 	return nil
+}
+
+// safeEntryName accepts plain relative paths such as "userData.db" and
+// "independent-media/<uuid>" that stay inside the extraction directory.
+func safeEntryName(name string) bool {
+	return name != "." && !strings.ContainsAny(name, `\:`) && path.Clean(name) == name &&
+		filepath.IsLocal(filepath.FromSlash(name))
 }
 
 func extractEntry(e *zip.File, dst string) error {
@@ -184,11 +197,42 @@ func (f *File) prepareDB() error {
 		db.Close()
 		return err
 	}
+	if err := f.readInstallID(db); err != nil {
+		db.Close()
+		return fmt.Errorf("installation id: %w", err)
+	}
 	if err := db.Close(); err != nil {
 		return err
 	}
 	f.DBHash, err = HashFile(f.DBPath)
 	return err
+}
+
+// readInstallID derives InstallID from the row JW Library writes when it
+// creates its database: on the app update and again on every restore of an
+// old-format backup. The first migration is used, so later schema updates do
+// not change the id. It stays empty if the row is missing.
+func (f *File) readInstallID(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'").Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	f.NewFormat = true
+	var installed, took string
+	err := db.QueryRow(`SELECT CAST(installed_on AS TEXT), CAST(execution_time AS TEXT)
+		FROM _sqlx_migrations ORDER BY version LIMIT 1`).Scan(&installed, &took)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256([]byte(installed + "|" + took))
+	f.InstallID = hex.EncodeToString(sum[:4])
+	return nil
 }
 
 // Close removes the extraction directory.

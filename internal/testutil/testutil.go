@@ -5,6 +5,7 @@ package testutil
 import (
 	"crypto/sha256"
 	"database/sql"
+	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -17,6 +18,12 @@ import (
 	"github.com/chaosben/jwlSyncFolderMerger/internal/jwltime"
 	"github.com/chaosben/jwlSyncFolderMerger/internal/model"
 )
+
+// schema2027 is the structure of the database JW Library writes since January
+// 2027, without any user data.
+//
+//go:embed schema16_2027.sql
+var schema2027 string
 
 // Date returns a UTC time on the given day of September 2026 at hour h.
 func Date(day, h int) time.Time { return time.Date(2026, 9, day, h, 0, 0, 0, time.UTC) }
@@ -176,26 +183,49 @@ func WriteJWL(t testing.TB, path, device string, modified time.Time, db *model.D
 // WriteJWLFiles is WriteJWL with media files (archive entry name -> content).
 func WriteJWLFiles(t testing.TB, path, device string, modified time.Time, db *model.DB, files map[string][]byte) {
 	t.Helper()
+	writeJWL(t, path, device, modified, db, files, "")
+}
+
+// WriteNewJWL writes db the way JW Library does since January 2027: rebuilt
+// database, "?UNKNOWN?" placeholders, media in a subfolder, manifest version 2.
+// Backups with the same install belong to the same installation.
+func WriteNewJWL(t testing.TB, path, device, install string, modified time.Time, db *model.DB, files map[string][]byte) {
+	t.Helper()
+	writeJWL(t, path, device, modified, db, files, install)
+}
+
+func writeJWL(t testing.TB, path, device string, modified time.Time, db *model.DB, files map[string][]byte, install string) {
+	t.Helper()
 	dir := t.TempDir()
 	tmpl := filepath.Join(dir, "template.db")
-	conn, err := jwlfile.OpenDB(tmpl)
-	if err != nil {
-		t.Fatal(err)
+	version, creation, mediaDir := 1, modified.Format("2006-01-02"), ""
+	if install == "" {
+		if err := dbwrite.CreateEmpty(tmpl); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		version, creation, mediaDir = 2, jwltime.FormatDB(modified), "independent-media/"
+		execDB(t, tmpl, schema2027)
 	}
-	if _, err := conn.Exec(schema16); err != nil {
-		t.Fatalf("create schema: %v", err)
-	}
-	conn.Close()
 	out := filepath.Join(dir, "out.db")
 	if _, err := dbwrite.Write(tmpl, out, db, dbwrite.Options{Marker: db.Marker, LastModified: modified}); err != nil {
 		t.Fatalf("write db: %v", err)
+	}
+	if install != "" {
+		execDB(t, out, `
+INSERT INTO _sqlx_migrations VALUES (16, 'initial schema', '`+install+`', 1, x'00', 12424276);
+UPDATE Location SET Specialty = '?UNKNOWN?', Edition = '?UNKNOWN?' WHERE BookNumber IS NULL AND Specialty IS NULL;
+UPDATE PlaylistItem SET ThumbnailFilePath = 'independent-media/' || ThumbnailFilePath;
+UPDATE IndependentMedia SET FilePath = 'independent-media/' || FilePath;
+UPDATE Note SET LastModified = replace(LastModified, 'Z', '.000Z'), Created = replace(Created, 'Z', '.000Z');
+UPDATE LastModified SET LastModified = '`+jwltime.FormatDB(modified)+`';`)
 	}
 	hash, err := jwlfile.HashFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := jwlfile.Manifest{
-		Name: filepath.Base(path), CreationDate: modified.Format("2006-01-02"), Version: 1,
+		Name: filepath.Base(path), CreationDate: creation, Version: version,
 		UserDataBackup: jwlfile.UserDataBackup{
 			LastModifiedDate: jwltime.FormatDB(modified), DeviceName: device,
 			DatabaseName: jwlfile.DefaultDBName, Hash: hash, SchemaVersion: 16,
@@ -207,13 +237,25 @@ func WriteJWLFiles(t testing.TB, path, device string, modified time.Time, db *mo
 		if err := os.WriteFile(p, content, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		src[name] = p
+		src[mediaDir+name] = p
 	}
 	if err := jwlfile.Write(path, m, out, src); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(path, modified, modified); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func execDB(t testing.TB, path, stmts string) {
+	t.Helper()
+	conn, err := jwlfile.OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Exec(stmts); err != nil {
+		t.Fatalf("prepare database: %v", err)
 	}
 }
 

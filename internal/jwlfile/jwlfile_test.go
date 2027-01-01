@@ -1,6 +1,12 @@
 package jwlfile
 
-import "testing"
+import (
+	"archive/zip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestUnpaddedHex(t *testing.T) {
 	tests := []struct{ name, in, want string }{
@@ -42,5 +48,46 @@ func TestMatchesMediaHash(t *testing.T) {
 		if got := MatchesMediaHash(tc.sum, tc.delivered); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestArchiveEntryNames(t *testing.T) {
+	for name, want := range map[string]bool{
+		"userData.db":             true,
+		"independent-media/a1-b2": true,
+		"":                        false,
+		".":                       false,
+		"..":                      false,
+		"../x":                    false,
+		"a/../../x":               false,
+		"a/../x":                  false,
+		"./x":                     false,
+		"/x":                      false,
+		"a//x":                    false,
+		`a\b`:                     false,
+		`..\x`:                    false,
+		"C:x":                     false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := filepath.Join(dir, "t.jwlibrary")
+			out, err := os.Create(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			zw := zip.NewWriter(out)
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.Write([]byte("x"))
+			zw.Close()
+			out.Close()
+			_, err = Open(p, filepath.Join(dir))
+			rejected := err != nil && strings.Contains(err.Error(), "unexpected entry")
+			if rejected == want {
+				t.Errorf("accepted = %v, want %v (%v)", !rejected, want, err)
+			}
+		})
 	}
 }

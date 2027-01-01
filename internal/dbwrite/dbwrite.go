@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -325,7 +326,7 @@ func (w *writer) media() error {
 	usedPath := map[string]bool{}
 	for i, h := range hashes {
 		m := w.db.Media[h]
-		path := m.FilePath
+		path := path.Base(m.FilePath) // newer apps deliver "independent-media/<uuid>"
 		if usedPath[path] {
 			path = uuidFromHash(h)
 		}

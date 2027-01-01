@@ -27,8 +27,9 @@ type Location struct {
 	Title, Specialty, Edition                                  sql.NullString
 }
 
-// LocKey is the natural key of a Location (everything except Title;
-// Specialty/Edition are coalesced like in IX_Location_Media).
+// LocKey is the natural key of a Location: everything except Title, with texts
+// in lower case and Specialty/Edition coalesced. That matches IX_Location_Key,
+// the unique index of the app since January 2027.
 type LocKey struct {
 	BookNumber, ChapterNumber, DocumentID, Track, MepsLanguage sql.NullInt64
 	IssueTagNumber, Type                                       int64
@@ -37,10 +38,13 @@ type LocKey struct {
 }
 
 func (l Location) Key() LocKey {
+	symbol := l.KeySymbol
+	symbol.String = strings.ToLower(symbol.String)
 	return LocKey{
 		BookNumber: l.BookNumber, ChapterNumber: l.ChapterNumber, DocumentID: l.DocumentID,
 		Track: l.Track, MepsLanguage: l.MepsLanguage, IssueTagNumber: l.IssueTagNumber,
-		Type: l.Type, KeySymbol: l.KeySymbol, Specialty: l.Specialty.String, Edition: l.Edition.String,
+		Type: l.Type, KeySymbol: symbol,
+		Specialty: strings.ToLower(l.Specialty.String), Edition: strings.ToLower(l.Edition.String),
 	}
 }
 
@@ -206,6 +210,7 @@ type DB struct {
 	InputFields   map[InputFieldKey]string
 	Media         map[string]Media        // by media key: content SHA-256 if the file was seen, else the delivered Hash
 	Playlists     map[string]PlaylistItem // by signature
+	MarkIDs       map[string]int64        // UserMarkId by GUID as delivered; tells related backups, never merged
 	Warnings      []string                // dangling references dropped while loading
 }
 
@@ -219,6 +224,7 @@ func NewDB() *DB {
 		InputFields: map[InputFieldKey]string{},
 		Media:       map[string]Media{},
 		Playlists:   map[string]PlaylistItem{},
+		MarkIDs:     map[string]int64{},
 	}
 }
 

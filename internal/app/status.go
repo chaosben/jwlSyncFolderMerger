@@ -25,10 +25,7 @@ func (r *runner) summarize(devices map[string]*device, names []string, cur *stat
 	r.rep.Known = []status.Device{}
 	for _, n := range names {
 		d := devices[n]
-		latest := d.base
-		if len(d.incoming) > 0 {
-			latest = d.incoming[len(d.incoming)-1]
-		}
+		latest := d.latest()
 		if latest == nil || (len(d.incoming) == 0 && r.now.Sub(latest.snap.Time) > r.cfg.DeviceExpiry) {
 			continue
 		}

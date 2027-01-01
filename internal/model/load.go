@@ -12,6 +12,16 @@ const (
 	MaxSchema = 16
 )
 
+// unknownValue is what JW Library writes since January 2027 into Specialty and
+// Edition of most, but not all, locations where older versions have NULL.
+const unknownValue = "?UNKNOWN?"
+
+func dropUnknown(s *sql.NullString) {
+	if s.String == unknownValue {
+		*s = sql.NullString{}
+	}
+}
+
 // Options adjust how a database is loaded.
 type Options struct {
 	// MediaKey returns the key under which a media row is stored in DB.Media
@@ -111,7 +121,7 @@ func (l *loader) locations() error {
 	} else if ok {
 		extra = "Specialty, Edition"
 	}
-	q := "SELECT LocationId, BookNumber, ChapterNumber, DocumentId, Track, IssueTagNumber, KeySymbol, MepsLanguage, Type, Title, " + extra + " FROM Location"
+	q := "SELECT LocationId, BookNumber, ChapterNumber, DocumentId, Track, IssueTagNumber, KeySymbol, MepsLanguage, Type, Title, " + extra + " FROM Location ORDER BY LocationId"
 	return l.each(q, func(r *sql.Rows) error {
 		var id int64
 		var loc Location
@@ -123,6 +133,8 @@ func (l *loader) locations() error {
 			l.out.Marker = loc.Title.String
 			return nil
 		}
+		dropUnknown(&loc.Specialty)
+		dropUnknown(&loc.Edition)
 		k := loc.Key()
 		l.locByID[id] = k
 		l.out.Locations[k] = loc
@@ -145,6 +157,7 @@ func (l *loader) userMarks() error {
 		}
 		m.Loc = k
 		l.markByID[id] = m.GUID
+		l.out.MarkIDs[m.GUID] = id
 		l.out.UserMarks[m.GUID] = m
 		return nil
 	})
